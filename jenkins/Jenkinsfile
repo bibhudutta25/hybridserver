@@ -58,7 +58,7 @@ def deployContainer(String target, String host, String user, String credentialId
 }
 
 pipeline {
-    agent any
+    agent { label 'linux' }
 
     options {
         timestamps()
