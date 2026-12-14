@@ -44,7 +44,7 @@ def deployContainer(String target, String host, String user, String credentialId
                     scp -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes "$archive" "${REMOTE_USER}@${REMOTE_HOST}:/tmp/$archive"
                     ssh -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes "${REMOTE_USER}@${REMOTE_HOST}" \\
                       "gunzip -c /tmp/$archive | docker load && (docker rm -f bridgeops-sample >/dev/null 2>&1 || true) && docker run --detach --name bridgeops-sample --restart unless-stopped --publish 80:8000 --env APP_VERSION='$IMAGE_TAG' --env DEPLOYMENT_ENV='$DEPLOYMENT_ENVIRONMENT' '$IMAGE_TAG' && rm -f /tmp/$archive"
-                    curl --fail --silent --show-error--retry 20 --retry-connrefused --retry-delay 3 --max-time 8 "http://${REMOTE_HOST}/health"
+                    curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 3 --max-time 8 "http://${REMOTE_HOST}/health"
                     rm -f "$archive"
                 ''')
             }
