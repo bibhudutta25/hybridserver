@@ -107,14 +107,26 @@ pipeline {
 
         stage('Test') {
             steps {
-                sh 'python -m pytest -q'
+                sh '''
+                    set -eu
+                    python3 -m venv .test-venv
+                    . .test-venv/bin/activate
+                    if [ "$DEPLOYMENT_TARGET" = "aws_lambda" ]; then
+                        python -m pip install pytest
+                        cd sample-lambda
+                    else
+                        cd sample-app
+                        python -m pip install -r requirements.txt pytest
+                    fi
+                    python -m pytest -q
+                '''
             }
         }
 
         stage('Build Docker image') {
             when { expression { params.DEPLOYMENT_TARGET != 'aws_lambda' } }
             steps {
-                sh 'docker build --pull -t "$IMAGE_TAG" .'
+                sh 'docker build --pull -t "$IMAGE_TAG" sample-app'
             }
         }
 
