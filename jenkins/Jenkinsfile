@@ -1,0 +1,215 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurperClassic
+
+def updateTargetResult(String target, Map result) {
+    def results = new JsonSlurperClassic().parseText(env.TARGET_RESULTS ?: '{}')
+    results[target] = result
+    env.TARGET_RESULTS = JsonOutput.toJson(results)
+}
+
+def sendCallback(String status, String errorMessage = '') {
+    try {
+        def payload = [
+            status: status,
+            error_message: errorMessage ?: null,
+            target_result: new JsonSlurperClassic().parseText(env.TARGET_RESULTS ?: '{}'),
+            jenkins_build_number: env.BUILD_NUMBER as Integer,
+            jenkins_build_url: env.BUILD_URL
+        ]
+        writeFile(file: 'bridgeops-event.json', text: JsonOutput.toJson(payload))
+        withCredentials([string(credentialsId: 'bridgeops-callback-token', variable: 'CALLBACK_TOKEN')]) {
+            sh(label: 'Report deployment status', script: '''
+                set +x
+                curl --silent --show-error --fail --max-time 10 \\
+                  -X POST \\
+                  -H "X-BridgeOps-Token: $CALLBACK_TOKEN" \\
+                  -H 'Content-Type: application/json' \\
+                  --data-binary @bridgeops-event.json \\
+                  "$BACKEND_CALLBACK_URL/api/internal/deployments/$DEPLOYMENT_ID/events"
+            ''')
+        }
+    } catch (Exception callbackError) {
+        echo 'BridgeOps status callback failed; inspect backend reachability and callback credential configuration.'
+    }
+}
+
+def deployContainer(String target, String host, String user, String credentialId) {
+    try {
+        withEnv(["REMOTE_HOST=${host}", "REMOTE_USER=${user}", "DEPLOYMENT_ENVIRONMENT=${target}"]) {
+            sshagent(credentials: [credentialId]) {
+                sh(label: "Deploy to ${target}", script: '''
+                    set -eu
+                    archive="bridgeops-${DEPLOYMENT_ID}.tar.gz"
+                    docker save "$IMAGE_TAG" | gzip > "$archive"
+                    scp -o BatchMode=yes -o StrictHostKeyChecking=yes "$archive" "${REMOTE_USER}@${REMOTE_HOST}:/tmp/$archive"
+                    ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "${REMOTE_USER}@${REMOTE_HOST}" \\
+                      "gunzip -c /tmp/$archive | docker load && (docker rm -f bridgeops-sample >/dev/null 2>&1 || true) && docker run --detach --name bridgeops-sample --restart unless-stopped --publish 80:8000 --env APP_VERSION='$IMAGE_TAG' --env DEPLOYMENT_ENV='$DEPLOYMENT_ENVIRONMENT' '$IMAGE_TAG' && rm -f /tmp/$archive"
+                    curl --fail --silent --show-error --retry 10 --retry-delay 3 --max-time 8 "http://${REMOTE_HOST}/health"
+                    rm -f "$archive"
+                ''')
+            }
+        }
+        updateTargetResult(target, [status: 'success', address: "http://${host}", health: 'passed', image_tag: params.IMAGE_TAG])
+    } catch (Exception deployError) {
+        updateTargetResult(target, [status: 'failed', health: 'failed'])
+        env.DEPLOYMENT_ERROR = "${target} deployment or health check failed"
+        currentBuild.result = 'FAILURE'
+    }
+}
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 45, unit: 'MINUTES')
+    }
+
+    parameters {
+        string(name: 'DEPLOYMENT_ID', defaultValue: '', description: 'BridgeOps deployment record ID')
+        string(name: 'REPOSITORY_URL', defaultValue: '', description: 'Trusted HTTPS repository URL')
+        string(name: 'BRANCH', defaultValue: 'main', description: 'Git branch')
+        choice(name: 'DEPLOYMENT_MODE', choices: ['public', 'private', 'hybrid', 'lambda'], description: 'Deployment mode')
+        choice(name: 'DEPLOYMENT_TARGET', choices: ['aws_ec2', 'virtualbox', 'both', 'aws_lambda'], description: 'Configured target')
+        string(name: 'IMAGE_TAG', defaultValue: '', description: 'Unique image tag assigned by BridgeOps')
+    }
+
+    environment {
+        TARGET_RESULTS = '{}'
+        DEPLOYMENT_ERROR = ''
+    }
+
+    stages {
+        stage('Validate request') {
+            steps {
+                script {
+                    if (!(params.DEPLOYMENT_ID ==~ /[0-9a-fA-F-]{36}/)) error('Invalid deployment ID')
+                    if (!(params.BRANCH ==~ /[A-Za-z0-9][A-Za-z0-9._\/-]{0,127}/) || params.BRANCH.contains('..')) error('Invalid branch')
+                    if (!(params.IMAGE_TAG ==~ /bridgeops:[0-9a-f]{12}/)) error('Invalid image tag')
+                    def expectedTargets = [public: 'aws_ec2', private: 'virtualbox', hybrid: 'both', lambda: 'aws_lambda']
+                    if (expectedTargets[params.DEPLOYMENT_MODE] != params.DEPLOYMENT_TARGET) error('Deployment mode and target do not match')
+                    if (!(params.REPOSITORY_URL ==~ /https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9._\/-]+(\.git)?/)) error('Repository URL must be HTTPS')
+                    def normalizedRepo = params.REPOSITORY_URL.replaceFirst(/\.git$/, '').replaceAll(/\/$/, '').toLowerCase()
+                    def trustedRepos = (env.BRIDGEOPS_TRUSTED_REPOSITORIES ?: '').split(',').collect { it.trim().replaceFirst(/\.git$/, '').replaceAll(/\/$/, '').toLowerCase() }.findAll { it }
+                    if (!trustedRepos.contains(normalizedRepo)) error('Repository is not in BRIDGEOPS_TRUSTED_REPOSITORIES')
+                    if (!env.BACKEND_CALLBACK_URL) error('BACKEND_CALLBACK_URL is not configured')
+                    sendCallback('running')
+                }
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                checkout([$class: 'GitSCM', branches: [[name: params.BRANCH]], userRemoteConfigs: [[url: params.REPOSITORY_URL]], extensions: [[$class: 'CloneOption', shallow: true, timeout: 10]]])
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'python -m pytest -q'
+            }
+        }
+
+        stage('Build Docker image') {
+            when { expression { params.DEPLOYMENT_TARGET != 'aws_lambda' } }
+            steps {
+                sh 'docker build --pull -t "$IMAGE_TAG" .'
+            }
+        }
+
+        stage('Deploy AWS EC2') {
+            when { expression { params.DEPLOYMENT_TARGET in ['aws_ec2', 'both'] } }
+            steps {
+                script {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                        if (!env.AWS_EC2_HOST || !env.AWS_EC2_SSH_USER) error('AWS EC2 target is not configured in Jenkins')
+                        deployContainer('aws_ec2', env.AWS_EC2_HOST, env.AWS_EC2_SSH_USER, 'aws-ec2-ssh-key')
+                        if (currentBuild.result == 'FAILURE') error('AWS EC2 deployment failed')
+                    }
+                }
+            }
+        }
+
+        stage('Deploy VirtualBox VM') {
+            when { expression { params.DEPLOYMENT_TARGET in ['virtualbox', 'both'] } }
+            steps {
+                script {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                        if (!env.PRIVATE_VM_HOST || !env.PRIVATE_VM_SSH_USER) error('VirtualBox target is not configured in Jenkins')
+                        deployContainer('virtualbox', env.PRIVATE_VM_HOST, env.PRIVATE_VM_SSH_USER, 'private-vm-ssh-key')
+                        if (currentBuild.result == 'FAILURE') error('VirtualBox deployment failed')
+                    }
+                }
+            }
+        }
+
+        stage('Deploy Lambda') {
+            when { expression { params.DEPLOYMENT_TARGET == 'aws_lambda' } }
+            steps {
+                script {
+                    try {
+                        if (!env.AWS_REGION || !env.AWS_LAMBDA_FUNCTION_NAME) error('AWS Lambda target is not configured in Jenkins')
+                        sh '''
+                            set -eu
+                            test -f sample-lambda/lambda_function.py
+                            cd sample-lambda
+                            python -m pytest -q
+                            zip -q ../lambda-package.zip lambda_function.py
+                            cd ..
+                            aws lambda update-function-code --function-name "$AWS_LAMBDA_FUNCTION_NAME" --zip-file fileb://lambda-package.zip --region "$AWS_REGION" >/dev/null
+                            for attempt in $(seq 1 30); do
+                              state=$(aws lambda get-function-configuration --function-name "$AWS_LAMBDA_FUNCTION_NAME" --region "$AWS_REGION" --query LastUpdateStatus --output text)
+                              [ "$state" = "Successful" ] && exit 0
+                              [ "$state" = "Failed" ] && exit 1
+                              sleep 5
+                            done
+                            exit 1
+                        '''
+                        updateTargetResult('aws_lambda', [status: 'success', function_name: env.AWS_LAMBDA_FUNCTION_NAME, update_status: 'Successful'])
+                    } catch (Exception deployError) {
+                        updateTargetResult('aws_lambda', [status: 'failed', update_status: 'Failed'])
+                        env.DEPLOYMENT_ERROR = 'AWS Lambda update failed'
+                        currentBuild.result = 'FAILURE'
+                        error(env.DEPLOYMENT_ERROR)
+                    }
+                }
+            }
+        }
+
+        stage('Verify required targets') {
+            steps {
+                script {
+                    def results = new JsonSlurperClassic().parseText(env.TARGET_RESULTS ?: '{}')
+                    if (!results || results.values().any { it.status != 'success' }) {
+                        env.DEPLOYMENT_ERROR = env.DEPLOYMENT_ERROR ?: 'One or more required target health checks failed'
+                        error(env.DEPLOYMENT_ERROR)
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                sendCallback('success')
+            }
+        }
+        failure {
+            script {
+                sendCallback('failed', env.DEPLOYMENT_ERROR ?: 'Pipeline failed; inspect the Jenkins build log')
+            }
+        }
+        aborted {
+            script {
+                sendCallback('cancelled')
+            }
+        }
+        always {
+            script {
+                sh 'rm -f bridgeops-event.json lambda-package.zip'
+            }
+        }
+    }
+}
